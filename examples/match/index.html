@@ -1,0 +1,287 @@
+<!doctype html>
+<!--
+  Turn-based multiplayer with the OddsRabbit Apps SDK: Connect Four.
+
+  Needs the `bridge:matches` scope and no server of yours. OddsRabbit keeps the
+  turns and the moves; this page keeps the rules. It shows inviting someone, a
+  join link, finding an opponent, taking turns, rematches and chat.
+
+  Run it locally, then open it in the playground and use "Open a tab as them"
+  (Data > Matches) to play the other side:
+    npx serve examples/match -l 3000
+    https://apps.oddsrabbit.com/playground/?gameUrl=http://localhost:3000/&app=four
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Four</title>
+    <script src="https://apps.oddsrabbit.com/sdk-v1.js"></script>
+    <style>
+      :root { --bg: #f7f7f9; --fg: #16161d; --muted: #6b6b78; --accent: #2f6fed; --card: #fff; --board: #2f5fb3; --hole: #dfe7f5; }
+      :root[data-theme='dark'] { --bg: #121217; --fg: #f2f2f5; --muted: #9a9aa8; --card: #1d1d25; --hole: #1b2a45; }
+      * { box-sizing: border-box; }
+      body { margin: 0 auto; max-width: 480px; min-height: 100vh; padding: 20px 16px; display: flex; flex-direction: column; gap: 12px; background: var(--bg); color: var(--fg); font: 16px/1.4 system-ui, sans-serif; }
+      h1 { margin: 0; font-size: 22px; }
+      p { margin: 0; }
+      .muted { color: var(--muted); }
+      button { min-height: 44px; padding: 10px 16px; border: 1px solid var(--muted); border-radius: 10px; background: var(--card); color: var(--fg); font: inherit; }
+      button.primary { border-color: var(--accent); background: var(--accent); color: #fff; }
+      button:disabled { opacity: 0.5; }
+      #rows { display: flex; flex-direction: column; gap: 8px; }
+      #rows button { text-align: left; }
+      form { display: flex; gap: 8px; }
+      input { flex: 1; min-width: 0; padding: 10px; border: 1px solid var(--muted); border-radius: 10px; background: var(--card); color: var(--fg); font: inherit; text-transform: uppercase; }
+      #board { display: grid; grid-template-columns: repeat(7, 1fr); gap: 6px; padding: 8px; border-radius: 12px; background: var(--board); }
+      #board button { min-height: 0; aspect-ratio: 1; padding: 0; border: 0; border-radius: 50%; background: var(--hole); opacity: 1; }
+      #board .p0 { background: #d8432b; }
+      #board .p1 { background: #e3ab17; }
+      #board .last { outline: 3px solid #fff; outline-offset: -3px; }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <section id="home">
+      <h1>Four in a row</h1>
+      <p class="muted" id="home-note"></p>
+      <div id="rows"></div>
+      <button id="sign-in" class="primary" type="button" hidden>Sign in to play</button>
+      <div id="start" hidden style="display: grid; gap: 8px; margin-top: 12px">
+        <button id="invite" class="primary" type="button">Invite someone</button>
+        <button id="link" type="button">Play with a link</button>
+        <button id="quick" type="button">Find an opponent</button>
+        <form id="join"><input id="code" maxlength="6" placeholder="Join code" aria-label="Join code" /><button>Join</button></form>
+      </div>
+    </section>
+
+    <section id="match" hidden style="display: grid; gap: 12px">
+      <p id="who"></p>
+      <div id="board"></div>
+      <p id="note" class="muted" role="status"></p>
+      <button id="accept" class="primary" type="button">Accept</button>
+      <button id="share" class="primary" type="button">Share the link</button>
+      <button id="again" class="primary" type="button">Play again</button>
+      <button id="chat" type="button">Chat</button>
+      <button id="nudge" type="button">Nudge</button>
+      <button id="leave" type="button"></button>
+      <button id="back" type="button">Back to games</button>
+    </section>
+
+    <script>
+      const OR = window.OddsRabbit;
+      const GAME = 'open'; // the match type for games that keep their own rules
+      const COLS = 7;
+      const ROWS = 6;
+      const DAY = 24 * 60 * 60 * 1000;
+      const $ = (id) => document.getElementById(id);
+      const can = (verb) => OR.capabilities.has(`matches.${verb}`);
+
+      let match = null;
+      let stopWatching = null;
+
+      // ---- the rules --------------------------------------------------------
+
+      /** Drop a disc. Returns the new position, or null when the move is illegal. */
+      function drop(position, seat, col) {
+        if (position.over || !Number.isInteger(col) || col < 0 || col >= COLS) return null;
+        const row = position.board.findIndex((r) => r[col] === null);
+        if (row === -1) return null;
+        const board = position.board.map((r) => [...r]);
+        board[row][col] = seat;
+        const count = (dr, dc) => {
+          let n = 0;
+          while (board[row + dr * (n + 1)]?.[col + dc * (n + 1)] === seat) n++;
+          return n;
+        };
+        const won = [[0, 1], [1, 0], [1, 1], [1, -1]].some(([dr, dc]) => 1 + count(dr, dc) + count(-dr, -dc) >= 4);
+        const full = board.every((r) => r.every((cell) => cell !== null));
+        return { board, last: [row, col], over: won || full, winner: won ? seat : null };
+      }
+
+      /**
+       * The position, by replaying every move. The other player's moves come
+       * from their device, so check each one: `broken` means one was illegal,
+       * or claimed an ending the board doesn't show.
+       */
+      function replay(view) {
+        let position = { board: Array.from({ length: ROWS }, () => Array(COLS).fill(null)), last: null, over: false, winner: null };
+        for (const { seat, move } of view.view.history ?? []) {
+          if (move.type === 'claim') continue; // OddsRabbit's own entry: a player who stopped was timed out
+          let col;
+          try {
+            col = JSON.parse(move.data).col;
+          } catch {
+            return { ...position, broken: true };
+          }
+          const next = drop(position, seat, col);
+          if (!next || !!move.end !== next.over || (move.end && move.end.winner !== next.winner)) return { ...position, broken: true };
+          position = next;
+        }
+        return position;
+      }
+
+      // ---- the screens ------------------------------------------------------
+
+      const nameOf = (p) => (p.isSelf ? 'You' : p.username);
+      const others = (m) => m.players.filter((p) => !p.isSelf);
+
+      async function showHome() {
+        stopWatching?.();
+        match = null;
+        $('match').hidden = true;
+        $('home').hidden = false;
+        const rows = await OR.matches.list({ status: 'all' });
+        $('home-note').textContent = rows.length ? '' : 'Take turns whenever you like. You’ll get a notification when it’s yours.';
+        $('rows').replaceChildren(
+          ...rows.map((m) => {
+            const b = document.createElement('button');
+            const state =
+              m.mySeatStatus === 'invited' ? 'challenged you'
+              : m.status === 'lobby' ? 'waiting'
+              : m.status === 'active' ? (m.isMyTurn ? 'your turn' : 'their turn')
+              : 'finished';
+            // textContent, never innerHTML: names come from other people.
+            b.textContent = `${others(m).map(nameOf).join(', ') || 'Open table'} · ${state}`;
+            b.addEventListener('click', () => open(m.matchUuid));
+            return b;
+          })
+        );
+      }
+
+      function open(matchUuid) {
+        return attempt(async () => enter(await OR.matches.get({ matchUuid })));
+      }
+
+      function enter(view) {
+        $('home').hidden = true;
+        $('match').hidden = false;
+        render(view);
+        stopWatching?.();
+        // Calls back whenever something changed, until the match is over.
+        stopWatching = OR.matches.watch(view.matchUuid, render, { followRematch: true });
+      }
+
+      function render(view) {
+        match = view;
+        const position = replay(view);
+        const active = view.status === 'active';
+        const invited = view.mySeatStatus === 'invited';
+        const live = active && view.isMyTurn && !position.broken;
+
+        $('who').textContent = view.players.map((p) => nameOf(p) + (p.status === 'invited' && !p.isSelf ? ' (hasn’t answered)' : '')).join(' vs ');
+        $('board').replaceChildren(
+          ...Array.from({ length: ROWS * COLS }, (_, i) => {
+            const row = ROWS - 1 - Math.floor(i / COLS);
+            const col = i % COLS;
+            const seat = position.board[row][col];
+            const cell = document.createElement('button');
+            cell.type = 'button';
+            cell.setAttribute('aria-label', `Column ${col + 1}`);
+            if (seat !== null) cell.className = `p${seat}`;
+            if (position.last && position.last[0] === row && position.last[1] === col) cell.classList.add('last');
+            cell.disabled = !live;
+            cell.addEventListener('click', () => play(col));
+            return cell;
+          })
+        );
+
+        const winner = view.players.find((p) => p.seat === view.winnerSeat);
+        $('note').textContent =
+          position.broken ? 'The other player’s game sent a move that isn’t allowed, so this match can’t go on.'
+          : invited ? 'You’ve been challenged.'
+          : view.status === 'lobby' ? (view.joinCode ? `Waiting for someone to join. Code: ${view.joinCode}` : 'Waiting for the other player.')
+          : active ? (view.isMyTurn ? 'Your turn.' : `${others(view).map(nameOf).join(', ')} to play. You’ll get a notification.`)
+          : view.status === 'abandoned' ? 'This table closed.'
+          : winner ? `${nameOf(winner)} won.` : 'A draw.';
+
+        const rematch = view.rematch;
+        $('again').hidden = !rematch || rematch.mine;
+        $('again').textContent = rematch?.nextMatchUuid ? 'Go to the new game' : rematch?.theirs ? 'They want to play again. Play?' : 'Play again';
+        $('accept').hidden = !invited;
+        $('share').hidden = !view.joinCode;
+        $('chat').hidden = !can('openChat') || view.status === 'lobby';
+        const quiet = active && !view.isMyTurn && Date.now() - Date.parse(view.turnStartedAt) > DAY;
+        $('nudge').hidden = !quiet;
+        $('leave').hidden = !(active || view.status === 'lobby');
+        $('leave').textContent = active ? 'Resign' : invited ? 'Decline' : 'Close table';
+      }
+
+      // ---- talking to OddsRabbit --------------------------------------------
+
+      /** Run something that can fail, and say why in the player's words. */
+      async function attempt(work) {
+        try {
+          await work();
+        } catch (error) {
+          const text = error?.message || 'Something went wrong. Try again.';
+          $(match ? 'note' : 'home-note').textContent = text;
+          // Another device moved first: show the match as it is now.
+          if (match && error?.code === 'match/version-conflict') render(await OR.matches.get({ matchUuid: match.matchUuid }));
+        }
+      }
+
+      function play(col) {
+        const next = drop(replay(match), match.mySeat, col);
+        if (!next) return;
+        // `data` is text, so anything else goes through JSON.
+        const move = { data: JSON.stringify({ col }) };
+        if (next.over) move.end = { winner: next.winner };
+        attempt(async () => render(await OR.matches.move({ matchUuid: match.matchUuid, version: match.version, move })));
+      }
+
+      $('invite').addEventListener('click', () => attempt(async () => {
+        const made = await OR.matches.invite({ seats: 2 });
+        if (made) enter(made); // null: they closed the window
+      }));
+      $('link').addEventListener('click', () => attempt(async () => enter(await OR.matches.create({ game: GAME, maxPlayers: 2, open: true }))));
+      $('quick').addEventListener('click', () => attempt(async () => enter(await OR.matches.quick({ game: GAME }))));
+      $('join').addEventListener('submit', (event) => {
+        event.preventDefault();
+        attempt(async () => enter(await OR.matches.join({ joinCode: $('code').value.trim().toUpperCase() })));
+      });
+      $('accept').addEventListener('click', () => attempt(async () => render(await OR.matches.join({ matchUuid: match.matchUuid }))));
+      $('share').addEventListener('click', () => attempt(() => OR.actions.share({
+        title: 'Four in a row',
+        // OddsRabbit opens your game with { target: 'join', joinCode }.
+        text: `Play me! https://www.oddsrabbit.com/games/YOUR-SLUG/?target=join&code=${match.joinCode}`,
+      })));
+      $('again').addEventListener('click', () => attempt(async () => {
+        if (match.rematch.nextMatchUuid) return open(match.rematch.nextMatchUuid);
+        const { match: finished, next } = await OR.matches.rematch({ matchUuid: match.matchUuid });
+        next ? enter(next) : enter(finished);
+      }));
+      $('chat').addEventListener('click', () => attempt(() => OR.matches.openChat({ matchUuid: match.matchUuid })));
+      $('nudge').addEventListener('click', () => attempt(async () => {
+        await OR.matches.nudge({ matchUuid: match.matchUuid });
+        $('note').textContent = 'Nudged.';
+      }));
+      $('leave').addEventListener('click', () => attempt(async () => {
+        const left = await OR.matches.resign({ matchUuid: match.matchUuid });
+        left.status === 'finished' ? render(left) : showHome();
+      }));
+      $('back').addEventListener('click', showHome);
+      $('sign-in').addEventListener('click', () => OR.actions.requestSignIn('Sign in to play with friends.'));
+
+      OR.whenReady().then(async () => {
+        document.documentElement.dataset.theme = OR.colorScheme === 'dark' ? 'dark' : 'light';
+        if (!OR.user || !can('get')) {
+          $('match').hidden = true;
+          $('home-note').textContent = can('get') || !OR.user ? 'Play with friends, one move at a time.' : 'Multiplayer isn’t available here yet.';
+          $('sign-in').hidden = !!OR.user || !OR.capabilities.has('actions.requestSignIn');
+          OR.ready();
+          return;
+        }
+        $('start').hidden = false;
+        $('invite').hidden = !can('invite'); // older app versions: the link still works
+        await showHome();
+        // Back in view, or a turn arrived in another match: bring the list up to date.
+        for (const event of ['resume', 'match-changed']) OR.lifecycle.on(event, () => { if (!match) showHome(); });
+        // Opened from a notification or an invite link.
+        const from = OR.initialState;
+        if (from?.target === 'match') await open(from.matchUuid);
+        else if (from?.target === 'join') await attempt(async () => enter(await OR.matches.join({ joinCode: from.joinCode })));
+        OR.ready();
+      });
+    </script>
+  </body>
+</html>
